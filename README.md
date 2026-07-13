@@ -222,3 +222,6 @@ To test the barcode registration features:
    This generates a `my_generated_barcode.png` file containing your metadata.
 3. In the Web UI on `http://localhost:3000/camera.html`, click **Upload Barcode** and select the generated PNG image.
 4. The system will decode the metadata, save it to the backend, and automatically load your color into the lipstick category swatch panel.
+
+<img width="2560" height="1706" alt="IMG_20260519_200248_055" src="https://github.com/user-attachments/assets/c58f6fee-a2b7-4dab-8592-1d8f85c8d230" />
+Second Runner up in Naturals Beauty Hackahton with 25,000 INR as cash prize.
