@@ -249,26 +249,36 @@ def scan_barcode(request):
         # Decode image
         img_bytes = base64.b64decode(barcode_b64)
 
-        # Try to decode barcode using pyzbar
+        # Try to decode barcode using pyzbar, then OpenCV BarcodeDetector fallback
+        barcode_data = ''
         try:
             from pyzbar.pyzbar import decode as pyzbar_decode
             from PIL import Image
             img = Image.open(BytesIO(img_bytes))
             decoded_objects = pyzbar_decode(img)
-
             if decoded_objects:
                 barcode_data = decoded_objects[0].data.decode('utf-8')
-            else:
-                # If pyzbar can't decode, treat the raw data as content
-                barcode_data = request.data.get('manual_content', '')
-                if not barcode_data:
-                    return Response({'success': False, 'error': 'No barcode detected in image'},
-                                    status=status.HTTP_400_BAD_REQUEST)
-        except ImportError:
-            # pyzbar not installed, use manual content
+        except (ImportError, OSError):
+            pass
+
+        if not barcode_data:
+            try:
+                import cv2
+                import numpy as np
+                img_arr = np.frombuffer(img_bytes, dtype=np.uint8)
+                cv_img = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
+                if cv_img is not None and hasattr(cv2, 'barcode'):
+                    detector = cv2.barcode.BarcodeDetector()
+                    ok, decoded_info, _, _ = detector.detectAndDecode(cv_img)
+                    if ok and decoded_info:
+                        barcode_data = next((d for d in decoded_info if d), '')
+            except Exception:
+                pass
+
+        if not barcode_data:
             barcode_data = request.data.get('manual_content', '')
             if not barcode_data:
-                return Response({'success': False, 'error': 'pyzbar not installed. Provide manual_content.'},
+                return Response({'success': False, 'error': 'No barcode detected in image. Try manual product entry.'},
                                 status=status.HTTP_400_BAD_REQUEST)
 
         # Parse the barcode content

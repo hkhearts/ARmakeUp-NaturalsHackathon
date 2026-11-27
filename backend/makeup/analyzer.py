@@ -241,7 +241,7 @@ class SkinToneAnalyzer:
         face_cascade = cv2.CascadeClassifier(
             cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
         )
-        faces = face_cascade.detectMultiScale(gray, 1.3, 5)
+        faces = () if face_cascade.empty() else face_cascade.detectMultiScale(gray, 1.3, 5)
 
         if len(faces) == 0:
             # Last resort: sample center of image
