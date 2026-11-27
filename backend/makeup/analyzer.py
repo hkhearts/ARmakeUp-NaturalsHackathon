@@ -11,8 +11,16 @@ forehead + cheek regions detected via MediaPipe Face Mesh.
 """
 
 import base64
-import cv2
+from io import BytesIO
 import numpy as np
+from PIL import Image
+
+try:
+    import cv2
+    HAS_CV2 = True
+except ImportError:
+    cv2 = None
+    HAS_CV2 = False
 
 try:
     import mediapipe as mp
@@ -191,16 +199,22 @@ class SkinToneAnalyzer:
             )
 
     def decode_base64_image(self, b64_string: str) -> np.ndarray:
-        """Decode a base64-encoded image string to an OpenCV BGR array."""
-        # Strip data URI prefix if present
+        """Decode a base64-encoded image string to a BGR numpy array."""
         if ',' in b64_string:
             b64_string = b64_string.split(',', 1)[1]
         img_bytes = base64.b64decode(b64_string)
-        img_array = np.frombuffer(img_bytes, dtype=np.uint8)
-        img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("Failed to decode image")
-        return img
+        if HAS_CV2:
+            img_array = np.frombuffer(img_bytes, dtype=np.uint8)
+            img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+            if img is None:
+                raise ValueError("Failed to decode image")
+            return img
+        try:
+            pil_img = Image.open(BytesIO(img_bytes)).convert('RGB')
+        except Exception as exc:
+            raise ValueError("Failed to decode image") from exc
+        rgb = np.asarray(pil_img, dtype=np.uint8)
+        return rgb[:, :, ::-1].copy()
 
     def _get_face_landmarks(self, img_rgb: np.ndarray):
         """Run MediaPipe face mesh and return normalized landmarks."""
@@ -236,7 +250,25 @@ class SkinToneAnalyzer:
         return np.array([])
 
     def _sample_skin_pixels_fallback(self, img_bgr: np.ndarray) -> np.ndarray:
-        """Fallback: use OpenCV face detection + center region sampling."""
+        """Fallback: use OpenCV face detection or YCbCr center-region skin sampling."""
+        if not HAS_CV2:
+            h, w = img_bgr.shape[:2]
+            roi = img_bgr[h // 4: (3 * h) // 4, w // 4: (3 * w) // 4]
+            if roi.size == 0:
+                return img_bgr.reshape(-1, 3)
+            b = roi[:, :, 0].astype(np.float32)
+            g = roi[:, :, 1].astype(np.float32)
+            r = roi[:, :, 2].astype(np.float32)
+            cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
+            cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
+            skin_mask = (cb >= 77) & (cb <= 127) & (cr >= 133) & (cr <= 173)
+            skin_pixels = roi[skin_mask]
+            if len(skin_pixels) >= 50:
+                return skin_pixels
+            cy, cx = h // 2, w // 2
+            patch = img_bgr[max(0, cy - 30):min(h, cy + 30), max(0, cx - 30):min(w, cx + 30)]
+            return patch.reshape(-1, 3)
+
         gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
         face_cascade = cv2.CascadeClassifier(
             cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
@@ -287,10 +319,16 @@ class SkinToneAnalyzer:
                     'lab_values': {'L': 50.0, 'a': 10.0, 'b': 15.0}}
 
         # Remove outliers using IQR on luminance
-        lab_pixels = cv2.cvtColor(
-            skin_pixels_bgr.reshape(-1, 1, 3).astype(np.uint8),
-            cv2.COLOR_BGR2LAB
-        ).reshape(-1, 3).astype(np.float64)
+        if HAS_CV2:
+            lab_pixels = cv2.cvtColor(
+                skin_pixels_bgr.reshape(-1, 1, 3).astype(np.uint8),
+                cv2.COLOR_BGR2LAB
+            ).reshape(-1, 3).astype(np.float64)
+            lab_pixels[:, 0] = lab_pixels[:, 0] * 100.0 / 255.0
+            lab_pixels[:, 1] = lab_pixels[:, 1] - 128.0
+            lab_pixels[:, 2] = lab_pixels[:, 2] - 128.0
+        else:
+            lab_pixels = self._bgr_to_standard_lab(skin_pixels_bgr)
 
         L_vals = lab_pixels[:, 0]
         q1, q3 = np.percentile(L_vals, [25, 75])
@@ -301,16 +339,10 @@ class SkinToneAnalyzer:
         if filtered.size == 0:
             filtered = lab_pixels
 
-        # Mean LAB values
-        mean_L = float(np.mean(filtered[:, 0]))
-        mean_a = float(np.mean(filtered[:, 1]))
-        mean_b = float(np.mean(filtered[:, 2]))
-
-        # LAB in OpenCV: L is [0,255] mapped from [0,100], a and b are [0,255] centered at 128
-        # Convert to standard LAB range
-        L_standard = mean_L * 100.0 / 255.0
-        a_standard = mean_a - 128.0
-        b_standard = mean_b - 128.0
+        # Mean standard LAB values
+        L_standard = float(np.mean(filtered[:, 0]))
+        a_standard = float(np.mean(filtered[:, 1]))
+        b_standard = float(np.mean(filtered[:, 2]))
 
         # Determine undertone based on the relationship between a* (red/green) and b* (yellow/blue)
         if b_standard > a_standard + 2.5:
@@ -343,6 +375,26 @@ class SkinToneAnalyzer:
             },
         }
 
+    def _bgr_to_standard_lab(self, bgr_pixels: np.ndarray) -> np.ndarray:
+        """Convert BGR uint8 pixels (N, 3) to standard CIE L*a*b* using NumPy."""
+        rgb = bgr_pixels[:, ::-1].astype(np.float64) / 255.0
+        lin = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+        # sRGB -> XYZ (D65)
+        X = lin[:, 0] * 0.4124564 + lin[:, 1] * 0.3575761 + lin[:, 2] * 0.1804375
+        Y = lin[:, 0] * 0.2126729 + lin[:, 1] * 0.7151522 + lin[:, 2] * 0.0721750
+        Z = lin[:, 0] * 0.0193339 + lin[:, 1] * 0.1191920 + lin[:, 2] * 0.9503041
+        # Normalize by D65 reference white
+        xr, yr, zr = X / 0.95047, Y / 1.00000, Z / 1.08883
+        eps = 216.0 / 24389.0
+        kappa = 24389.0 / 27.0
+        fx = np.where(xr > eps, np.cbrt(xr), (kappa * xr + 16.0) / 116.0)
+        fy = np.where(yr > eps, np.cbrt(yr), (kappa * yr + 16.0) / 116.0)
+        fz = np.where(zr > eps, np.cbrt(zr), (kappa * zr + 16.0) / 116.0)
+        L = 116.0 * fy - 16.0
+        a = 500.0 * (fx - fy)
+        b = 200.0 * (fy - fz)
+        return np.column_stack((L, a, b))
+
     def get_recommendations(self, undertone: str, surface_tone: str) -> dict:
         """Get color recommendations based on undertone + surface tone."""
         db = COLOR_DATABASE.get(undertone, COLOR_DATABASE['neutral'])
@@ -362,16 +414,19 @@ class SkinToneAnalyzer:
         Detects face, samples skin, determines undertone, returns recommendations.
         """
         img_bgr = self.decode_base64_image(b64_image)
-        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
 
-        # Try MediaPipe first, fallback to Haar cascade
-        landmarks = self._get_face_landmarks(img_rgb)
+        # Try MediaPipe first, fallback to Haar cascade / YCbCr skin mask
+        landmarks = None
+        if HAS_CV2 and self.face_mesh is not None:
+            img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+            landmarks = self._get_face_landmarks(img_rgb)
+
         if landmarks is not None:
             skin_pixels = self._sample_skin_pixels_mediapipe(img_bgr, landmarks)
             detection_method = 'mediapipe'
         else:
             skin_pixels = self._sample_skin_pixels_fallback(img_bgr)
-            detection_method = 'haar_cascade'
+            detection_method = 'haar_cascade' if HAS_CV2 else 'skin_mask_fallback'
 
         analysis = self._analyze_lab(skin_pixels)
         recommendations = self.get_recommendations(
